@@ -1,0 +1,66 @@
+name: Messages OLED Windows installer
+on:
+  push:
+    tags: ['messages-oled-0.22.1.3']
+permissions:
+  contents: read
+jobs:
+  installer:
+    if: github.repository == 'asterxsk/zapfast'
+    runs-on: windows-latest
+    timeout-minutes: 100
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: e6607f2e78d24dc47746eddeb1611486e13391e9
+          persist-credentials: false
+      - name: Verify source and install pinned toolchain
+        run: |
+          if ((git rev-parse HEAD) -ne 'e6607f2e78d24dc47746eddeb1611486e13391e9') { throw 'Wrong source commit' }
+          rustup toolchain install 1.98.0 --profile minimal
+          rustc -V
+      - name: Compile Windows x64
+        run: cargo build --locked --release --target x86_64-pc-windows-msvc
+      - uses: ruby/setup-ruby@7f797815d8adceb1c412e7abefdd1ab4abc47a5f
+        with:
+          ruby-version: '4.0'
+      - name: Build per-user MSI and verify installed executable
+        run: |
+          dotnet tool install --global wix --version 5.0.2
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $env:Path += ";$env:USERPROFILE\.dotnet\tools"
+          wix extension add --global WixToolset.Util.wixext/5.0.2
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $msi = "$PWD\zapfast-messages-oled-0.22.1.3-windows-x64.msi"
+          New-Item -ItemType Directory payload | Out-Null
+          Copy-Item target\x86_64-pc-windows-msvc\release\zapfast.exe, README.md, LICENSE, THIRD-PARTY-NOTICES.md, packaging\windows\zapfast-installer.txt payload
+          ruby packaging/windows/msi.rb payload $msi 0.22.1 x64
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $p = Start-Process msiexec.exe -ArgumentList "/i `"$msi`" /qn /norestart" -Wait -PassThru
+          if ($p.ExitCode) { throw "MSI install returned $($p.ExitCode)" }
+          $installed = "$env:LOCALAPPDATA\Programs\ZapFast\zapfast.exe"
+          if ((Get-FileHash $installed).Hash -ne (Get-FileHash payload\zapfast.exe).Hash) { throw 'Executable mismatch' }
+          if (!(Test-Path "$env:LOCALAPPDATA\Programs\ZapFast\zapfast-installer.txt")) { throw 'Missing installer marker' }
+          Get-FileHash $msi | Format-List
+      - uses: actions/upload-artifact@v7
+        with:
+          name: windows-msi
+          path: zapfast-*.msi
+          if-no-files-found: error
+          retention-days: 7
+  draft:
+    needs: installer
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: windows-msi
+      - name: Stage verified installer on the fork
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sha256sum *.msi
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --draft --title 'ZapFast 0.22.1 · Messages OLED for Windows x64' --notes 'Unofficial unsigned Windows x64 build from asterxsk/zapfast@e6607f2e78d24dc47746eddeb1611486e13391e9.' *.msi
+
